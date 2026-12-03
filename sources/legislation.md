@@ -2,11 +2,14 @@
 
 ## Machinery Safety
 
-### Machinery Directive — 2006/42/EC
+### Machinery Directive — 2006/42/EC - fino al 19 gennaio 2027
 - Official source: https://eur-lex.europa.eu/eli/dir/2006/42/oj?locale=it
 
 ### Machinery Regulation — EU 2023/1230
-- Consolidated text: https://eur-lex.europa.eu/eli/reg/2023/1230/ita
+
+- [Testo originale](https://eur-lex.europa.eu/eli/reg/2023/1230/oj/ita)
+- [Versione aggiornata](https://eur-lex.europa.eu/eli/reg/2023/1230/ita)
+- [Testo consolidato del 27/07/2026](https://eur-lex.europa.eu/eli/reg/2023/1230/2026-07-27/ita)
 
 ## Product Cybersecurity
 
