@@ -10,7 +10,9 @@ on:
     paths:
       - '.github/workflows/regulatory-monitor.yml'
       - 'scripts/regulatory_monitor.py'
+      - 'scripts/regulatory_text.py'
       - 'tests/test_regulatory_monitor.py'
+      - 'tests/test_regulatory_text.py'
 
 permissions:
   contents: read
@@ -57,7 +59,7 @@ jobs:
       - name: Check official sources and open issues
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 scripts/regulatory_monitor.py
+        run: python3 -m scripts.regulatory_monitor
 
       - name: Persist state, including successful partial checks
         if: always() && steps.restore.outcome == 'success' && hashFiles('monitor-state/state.json') != ''

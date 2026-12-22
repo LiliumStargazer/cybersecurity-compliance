@@ -13,6 +13,9 @@ from pathlib import Path
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
+# Running as a module keeps imports identical in CI and tests.
+from scripts import regulatory_text
+
 STATE = Path("monitor-state/state.json")
 CELLAR = "https://publications.europa.eu/webapi/rdf/sparql"
 NORMATTIVA = "https://api.normattiva.it/t/normattiva.api/bff-opendata/v1/api/v1/ricerca/aggiornati"
@@ -121,7 +124,7 @@ class PageText(HTMLParser):
             if "main" in self.stack or "article" in self.stack:
                 self.main.append(data)
 
-def parse_acn(raw):
+def parse_acn_snapshot(raw):
     parser = PageText()
     parser.feed(raw.decode("utf-8", errors="replace"))
     text = " ".join(parser.main or parser.body)
@@ -130,7 +133,11 @@ def parse_acn(raw):
     if re.search(r"access denied|verify you are human|captcha|errore nel caricamento", text, re.I):
         raise ValueError("ACN page returned a challenge or error")
     # Ignore query parameters on document links; keep text and document paths.
-    return ["sha256:" + digest([text, *sorted(set(parser.links))])]
+    return {"signal": ["sha256:" + digest([text, *sorted(set(parser.links))])],
+            "sections": {"Pagina ACN": text, "Link documentali": "\n".join(sorted(set(parser.links)))}}
+
+def parse_acn(raw):
+    return parse_acn_snapshot(raw)["signal"]
 
 def acn(url):
     # Use the same rendered representation on every run, to avoid raw/rendered
@@ -144,7 +151,8 @@ def acn(url):
              "--user-data-dir=" + profile, url],
             env=env, stderr=subprocess.DEVNULL, timeout=60,
         )
-    return parse_acn(rendered)
+    snapshot = parse_acn_snapshot(rendered)
+    return snapshot["signal"], {"version": snapshot["signal"][0], "url": url, "sections": snapshot["sections"]}
 
 def normattiva(start, end):
     payload = json.dumps({
@@ -179,7 +187,7 @@ def existing_markers():
         for marker in re.findall(r"<!-- regulatory-monitor:([0-9a-f]{64}) -->", issue.get("body") or "")
     }
 
-def notify(key, title, url, previous, current, markers):
+def notify(key, title, url, previous, current, markers, details=""):
     marker = digest([key, previous, current])
     if marker in markers:
         print(f"{key}: issue already exists")
@@ -195,6 +203,7 @@ def notify(key, title, url, previous, current, markers):
         "Non implica necessariamente una modifica normativa in vigore.\n\n"
         f"### Elementi nuovi\n{listing(added)}\n\n"
         f"### Elementi non più presenti\n{listing(removed)}\n\n"
+        + details +
         "- [ ] Verificare il documento e la sua vigenza.\n"
         "- [ ] Valutare impatto, responsabilità e scadenze.\n"
         "- [ ] Aggiornare le fonti archiviate, se necessario.\n\n"
@@ -217,6 +226,40 @@ def reconcile(key, title, url, current, state, markers):
         print(f"{key}: unchanged")
     state[key] = current
 
+def eu_text_signal(metadata):
+    # Related implementing acts and preparatory documents are still reported,
+    # but do not by themselves require downloading the consolidated text.
+    return sorted(item for item in metadata
+                  if item.startswith(("consolidated | ", "in-force | "))
+                  or (item.startswith("incoming:") and re.search(r"amend|correct|repeal|consolidat", item.split(" | ", 1)[0], re.I))
+                  or (item.startswith("outgoing:") and re.search(r"amended_by|corrected_by|repealed_by|consolidat", item.split(" | ", 1)[0], re.I)))
+
+def reconcile_document(key, title, url, current, state, markers, load_document, signal_filter=None):
+    """Fetch full text only to initialize it or when the metadata signal changes."""
+    previous = state.get(key)
+    texts = state.setdefault("document_texts", {})
+    previous_document = texts.get(key)
+    if previous_document is not None and previous == current:
+        print(f"{key}: unchanged; text comparison skipped")
+        return
+    if previous_document is not None and previous is not None and signal_filter and signal_filter(previous) == signal_filter(current):
+        notify(key, title, url, previous, current, markers,
+               details="### Confronto testuale\nNon eseguito: sono variati soltanto metadati collegati, non gli indicatori di modifica del testo consolidato.\n\n")
+        state[key] = current
+        return
+    document = load_document()
+    if previous is not None and previous != current:
+        if previous_document is None:
+            details = "### Confronto testuale\nPrima acquisizione del testo completo: nessuna versione precedente disponibile per il confronto.\n\n"
+        else:
+            details = regulatory_text.render_changes(previous_document, document)
+        notify(key, title, url, previous, current, markers, details=details)
+    else:
+        print(f"{key}: text baseline initialized ({len(document['sections'])} sections)")
+    # Only advance both snapshots after download, parsing and notification succeed.
+    texts[key] = document
+    state[key] = current
+
 def save_state(state):
     STATE.parent.mkdir(parents=True, exist_ok=True)
     STATE.write_text(json.dumps(state, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
@@ -230,13 +273,19 @@ def main():
     now = dt.datetime.now(dt.timezone.utc)
     for key, (title, celex, url) in EU_SOURCES.items():
         try:
-            reconcile(key, title, url, cellar(celex), state, markers)
+            metadata = cellar(celex)
+            if celex in regulatory_text.EU_MINIMUM:
+                reconcile_document(key, title, url, metadata, state, markers,
+                                   lambda: regulatory_text.eu_text(celex, metadata, fetch), eu_text_signal)
+            else:
+                reconcile(key, title, url, metadata, state, markers)
         except Exception as exc:
             errors.append((key, type(exc).__name__))
             print(f"{key}: ERROR: {type(exc).__name__}: {exc}", file=sys.stderr)
     for key, (title, url) in ACN_SOURCES.items():
         try:
-            reconcile(key, title, url, acn(url), state, markers)
+            signal, document = acn(url)
+            reconcile_document(key, title, url, signal, state, markers, lambda: document)
         except Exception as exc:
             errors.append((key, type(exc).__name__))
             print(f"{key}: ERROR: {type(exc).__name__}: {exc}", file=sys.stderr)
@@ -249,7 +298,8 @@ def main():
             end = min(start + dt.timedelta(days=7), now)
             found.update(normattiva(start, end))
             start = end
-        reconcile("nis2-it", "NIS2 — D.Lgs. 138/2024", NORM_LINK, sorted(found), state, markers)
+        reconcile_document("nis2-it", "NIS2 — D.Lgs. 138/2024", NORM_LINK,
+                           sorted(found), state, markers, regulatory_text.norm_text)
         state["normattiva_checked_at"] = now.isoformat()
     except Exception as exc:
         errors.append(("nis2-it", type(exc).__name__))
